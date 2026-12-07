@@ -546,7 +546,19 @@ async def dump_media_server(
             if len(listed.objects) == 1 and listed.objects[0].id == recording.id:
                 raw_didl = listed.raw_didl
         if raw_didl is None:
-            raw_didl = (await server.browse_metadata(recording.id)).raw_didl
+            try:
+                raw_didl = (await server.browse_metadata(recording.id)).raw_didl
+            except DLNAError as ex:
+                if ex.upnp_error_code != 701:
+                    raise
+                try:
+                    listed = await server.browse(container_id, start=position, count=1)
+                except DLNAError:
+                    raise ex
+                matches = [item for item in listed.objects if item.id == recording.id]
+                if len(matches) != 1 or len(listed.objects) != 1:
+                    raise
+                raw_didl = listed.raw_didl
         write_xml(f'recording-{index:02d}.xml', raw_didl, 'didl', f'Recording {index} metadata')
         resource = recording.original_resource
         if resource is None:

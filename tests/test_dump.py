@@ -3,12 +3,14 @@
 import re
 from html import escape
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from xml.etree import ElementTree as ET
 
 import pytest
 
-from pydtcpip.dump import Redactor
+from pydtcpip.dump import Redactor, dump_media_server
+from pydtcpip.errors import DLNAError
 
 
 _FIXTURE_DIRECTORY = Path(__file__).parent / 'fixtures'
@@ -58,6 +60,72 @@ _DIDL = """<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns
 </item>
 </DIDL-Lite>
 """
+
+
+class DumpServer:
+    """Minimal media server for exercising the recording dump fallback."""
+
+    def __init__(self, error_code: int, fallback_items: tuple[object, ...]) -> None:
+        self.description = SimpleNamespace(raw_xml='<root/>', services=())
+        self.profile = SimpleNamespace(resolve_has_listing_only_metadata=lambda: False)
+        self.recording = SimpleNamespace(id='recording-1', upnp_class='object.item.videoItem', original_resource=None)
+        self.error = DLNAError('BrowseMetadata failed.', upnp_error_code=error_code)
+        self.fallback_items = fallback_items
+        self.browse_calls: list[tuple[str, int, int]] = []
+
+    async def browse(self, object_id: str, *, start: int, count: int) -> SimpleNamespace:
+        self.browse_calls.append((object_id, start, count))
+        if len(self.browse_calls) == 1:
+            return SimpleNamespace(
+                objects=(self.recording,), number_returned=1, raw_didl='<DIDL-Lite><item id="recording-1"/></DIDL-Lite>'
+            )
+        return SimpleNamespace(objects=self.fallback_items, raw_didl='<DIDL-Lite><item id="recording-1"/></DIDL-Lite>')
+
+    async def browse_metadata(self, object_id: str) -> SimpleNamespace:
+        raise self.error
+
+
+@pytest.mark.anyio
+async def test_dump_uses_parent_listing_after_metadata_error_701(tmp_path: Path) -> None:
+    server = DumpServer(701, (SimpleNamespace(id='recording-1'),))
+
+    files = await dump_media_server(server, tmp_path, http_session=object())  # type: ignore[arg-type]
+
+    assert (tmp_path / 'recording-01.xml').read_text(encoding='utf-8') == (
+        '<DIDL-Lite><item id="recording-1"/></DIDL-Lite>'
+    )
+    assert server.browse_calls == [('0', 0, 5), ('0', 0, 1)]
+    assert len(files) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    'fallback_items',
+    [(), (SimpleNamespace(id='different-recording'),), (SimpleNamespace(id='recording-1'), SimpleNamespace(id='recording-1'))],
+)
+async def test_dump_preserves_metadata_error_701_when_listing_is_not_unambiguous(
+    tmp_path: Path, fallback_items: tuple[object, ...]
+) -> None:
+    server = DumpServer(701, fallback_items)
+
+    with pytest.raises(DLNAError) as caught:
+        await dump_media_server(server, tmp_path, http_session=object())  # type: ignore[arg-type]
+
+    assert caught.value is server.error
+    assert caught.value.upnp_error_code == 701
+    assert server.browse_calls == [('0', 0, 5), ('0', 0, 1)]
+    assert not (tmp_path / 'recording-01.xml').exists()
+
+
+@pytest.mark.anyio
+async def test_dump_does_not_retry_parent_listing_for_other_metadata_errors(tmp_path: Path) -> None:
+    server = DumpServer(720, ())
+
+    with pytest.raises(DLNAError) as caught:
+        await dump_media_server(server, tmp_path, http_session=object())  # type: ignore[arg-type]
+
+    assert caught.value is server.error
+    assert server.browse_calls == [('0', 0, 5)]
 
 
 def test_description_keeps_only_known_values() -> None:
