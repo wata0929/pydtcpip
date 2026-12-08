@@ -95,7 +95,7 @@ async def test_dump_uses_parent_listing_after_metadata_error_701(tmp_path: Path)
         '<DIDL-Lite><item id="recording-1"/></DIDL-Lite>'
     )
     assert server.browse_calls == [('0', 0, 5), ('0', 0, 1)]
-    assert len(files) == 2
+    assert len(files) == 3
 
 
 @pytest.mark.anyio
